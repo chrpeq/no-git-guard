@@ -1,0 +1,11 @@
+{
+  // VS Code stores literal dotted keys; comments and trailing commas are legal here.
+  // A commented-out line is not a setting: "git.enabled": true,
+  "git.enabled": false,
+  "git.autoRepositoryDetection": false,
+  /* "git.openRepositoryInParentFolders": "always", */
+  "git.openRepositoryInParentFolders": "never",
+  "chat.checkpoints.enabled": false,
+  "editor.rulers": [100],
+  "terminal.integrated.cwd": "// not a comment, a string",
+}

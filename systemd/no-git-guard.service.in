@@ -1,0 +1,19 @@
+[Unit]
+Description=No-Git filesystem guard
+Documentation=file:@DOCDIR@/README.md
+After=local-fs.target
+Wants=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=@LIBDIR@/bin/no-git-guard --config @CONFIG@
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=no-git-guard
+
+[Install]
+WantedBy=multi-user.target

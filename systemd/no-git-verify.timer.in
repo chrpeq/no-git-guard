@@ -1,0 +1,13 @@
+[Unit]
+Description=Periodic no-git control in-force verification
+Documentation=file:@DOCDIR@/README.md
+
+[Timer]
+# Controls revert on tool updates, config rewrites and reboots, so check shortly
+# after boot and a few times a day. Persistent catches a run missed while down.
+OnBootSec=5min
+OnUnitActiveSec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

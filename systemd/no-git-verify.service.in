@@ -1,0 +1,11 @@
+[Unit]
+Description=Verify every configured no-git control is in force (fails loudly if any reverted)
+Documentation=file:@DOCDIR@/README.md
+
+[Service]
+Type=oneshot
+ExecStart=@LIBDIR@/bin/no-git-verify --config @CONFIG@
+# A oneshot has no start timeout by default; bound it so a hung check cannot stall the timer.
+TimeoutStartSec=120
+# A non-zero exit (a reverted control) marks this unit failed, which shows in
+# `systemctl --failed` and in the journal under the configured alert tag.

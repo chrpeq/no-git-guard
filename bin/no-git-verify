@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# no-git-verify — check that every configured no-git control is still in effective state.
+#
+# Why: controls kept in mutable state are lost silently. Three were lost that way before this
+# layer existed — an audit rule set deleted, a tool-side init guard wiped by an extension update,
+# a checkpointing key overwritten by a config rewrite — and nothing noticed until a backup broke.
+# This program reads each control's effective value (parsed TOML/JSONC, not a grep for the key),
+# checks the guard units and the command shim, and fails loudly the moment one has reverted.
+#
+# It only reads. It writes nothing except the optional report log, and it never runs a Git binary:
+# the shim is executed only after its text has been checked for a delegation path.
+#
+# Usage: no-git-verify [--config FILE] | --print-delegation-pattern
+# Exit status: 0 every control in force (ABSENT and UNVERIFIED do not fail), 1 at least one
+# REVERTED, 2 usage or configuration error.
+#
+# Shell options: `set -u` for misspelt variables and `pipefail` so a failed command inside the
+# report pipeline is not masked. `set -e` is not used because every check records its own result
+# and a failing probe must become a REVERTED line, not an abort.
+
+set -u -o pipefail
+
+here="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
+readonly lib_dir="${here}/../lib"
+config_file="${NO_GIT_GUARD_CONFIG:-/etc/no-git-guard/no-git-guard.toml}"
+
+# Heuristic text check for a shim that hands off to a real Git: a path ending in /git under any
+# bin directory, `exec … git`, `command git`, or `git "$@"`. It is a text heuristic, so a comment
+# can trigger it; the shipped shim is written to pass it. The test harness reads this pattern
+# through --print-delegation-pattern so there is one copy.
+# shellcheck disable=SC2016  # the `$@` is literal text to search for
+readonly delegation_pattern='/[A-Za-z0-9_./-]*bin/git([^A-Za-z0-9_.-]|$)|exec[[:space:]]+.*git|command[[:space:]]+git|git[[:space:]]+"\$@"'
+
+# The word the verifier passes to the shim. It is not one of the two version probes, so the shim
+# must refuse it with exit 126, and it shows up in the journal as subcommand=no-git-verify-probe,
+# which lets a count of blocked calls leave the verifier's own probes out.
+readonly shim_probe_word='no-git-verify-probe'
+readonly shim_probe_timeout=10
+
+pass=0 revert=0 unverified=0 absent=0
+lines=()
+guard_name="" log_file="" alert_tag=""
+
+die() {
+  printf 'no-git-verify: %s\n' "$1" >&2
+  exit 2
+}
+
+while (( $# > 0 )); do
+  case "$1" in
+    --config) (( $# >= 2 )) || die "--config needs a file"; config_file="$2"; shift 2 ;;
+    --print-delegation-pattern) printf '%s\n' "$delegation_pattern"; exit 0 ;;
+    -h|--help) printf 'Usage: no-git-verify [--config FILE] | --print-delegation-pattern\n'; exit 0 ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+command -v python3 >/dev/null 2>&1 || die "required command not found: python3"
+command -v timeout >/dev/null 2>&1 || die "required command not found: timeout"
+
+record() { # status name detail
+  local status="$1" name="$2" detail="$3" glyph
+  case "$status" in
+    OK) pass=$((pass + 1)); glyph='✓' ;;
+    REVERTED) revert=$((revert + 1)); glyph='✗' ;;
+    UNVERIFIED) unverified=$((unverified + 1)); glyph='~' ;;
+    ABSENT) absent=$((absent + 1)); glyph='·' ;;
+    *) die "internal error: unknown status '$status'" ;;
+  esac
+  lines+=("$(printf '%s %-10s %-34s %s' "$glyph" "$status" "$name" "$detail")")
+}
+
+check_unit() { # unit expect required
+  local unit="$1" expect="$2" required="$3" state enabled ok=1
+  state="$(systemctl is-active "$unit" 2>/dev/null)"
+  [[ "$state" == "active" ]] || ok=0
+  if [[ "$expect" == "active+enabled" ]]; then
+    enabled="$(systemctl is-enabled "$unit" 2>/dev/null)"
+    [[ "$enabled" == "enabled" ]] || ok=0
+    state="${state:-unknown}/${enabled:-unknown}"
+  fi
+  if (( ok )); then
+    record OK "$unit" "$state"
+  elif (( required )); then
+    record REVERTED "$unit" "${state:-unknown} — expected ${expect}"
+  else
+    record UNVERIFIED "$unit" "${state:-unknown} — expected ${expect} (not required)"
+  fi
+}
+
+# The shim must exist, contain no path to a real Git, block with exit 126 within a bounded time
+# and, where configured, be what `git` resolves to on PATH. The delegation check comes first so a
+# replaced shim that hands off to Git is reported without being executed. The probe runs under
+# timeout(1): a replaced shim that prompts, pages or waits on a lock must not hang the verifier.
+check_shim() { # path first_on_path
+  local shim="$1" first_on_path="$2" resolved status
+  if [[ ! -x "$shim" ]]; then
+    record REVERTED "git shim present" "${shim} missing or not executable — Git is unblocked"
+    return
+  fi
+  if grep -qE -- "$delegation_pattern" "$shim"; then
+    record REVERTED "git shim no-delegation" "${shim} references a real Git binary — not executed"
+    return
+  fi
+  record OK "git shim no-delegation" "no delegation path in ${shim}"
+  timeout "$shim_probe_timeout" "$shim" "$shim_probe_word" >/dev/null 2>&1 </dev/null
+  status=$?
+  if (( status == 126 )); then
+    record OK "git shim blocks" "'git ${shim_probe_word}' -> exit 126"
+  elif (( status == 124 )); then
+    record REVERTED "git shim blocks" "'git ${shim_probe_word}' hung for ${shim_probe_timeout} s — shim replaced or blocking"
+  else
+    record REVERTED "git shim blocks" "'git ${shim_probe_word}' -> exit ${status}, expected 126 — shim not blocking"
+  fi
+  if (( first_on_path )); then
+    resolved="$(command -v git 2>/dev/null)"
+    if [[ "$resolved" == "$shim" ]]; then
+      record OK "git shim first on PATH" "$resolved"
+    else
+      record REVERTED "git shim first on PATH" "PATH resolves git to '${resolved:-nothing}', not ${shim} — Git is unblocked"
+    fi
+  fi
+}
+
+check_absent() { # label root max_depth
+  local label="$1" root="$2" depth="$3" hit
+  if [[ ! -d "$root" ]]; then
+    record ABSENT "$label" "root absent: ${root}"
+    return
+  fi
+  hit="$(find "$root" -maxdepth "$depth" -name "$guard_name" -print -quit 2>/dev/null)"
+  if [[ -n "$hit" ]]; then
+    record REVERTED "$label" "live ${guard_name} at ${hit} — the source control is not taking effect"
+  else
+    record OK "$label" "no ${guard_name} under ${root} (depth ${depth})"
+  fi
+}
+
+plan="$(python3 -B "${lib_dir}/ngg_config.py" verify-plan "$config_file")" || exit 2
+settings="$(python3 -B "${lib_dir}/ngg_config.py" verify-settings "$config_file")" || exit 2
+
+while IFS=$'\t' read -r status name detail; do
+  [[ -n "$status" ]] && record "$status" "$name" "$detail"
+done <<< "$settings"
+
+while IFS=$'\t' read -r key a b c; do
+  case "$key" in
+    name) guard_name="$a" ;;
+    log_file) log_file="$a" ;;
+    alert_tag) alert_tag="$a" ;;
+    unit) check_unit "$a" "$b" "$c" ;;
+    shim) check_shim "$a" "$b" ;;
+    absent) check_absent "$a" "$b" "$c" ;;
+    "") ;;
+    *) die "internal error: unexpected plan record '$key'" ;;
+  esac
+done <<< "$plan"
+
+report() {
+  printf '\n=== no-git control verification — %s — %s ===\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" "$config_file"
+  printf '%s\n' "${lines[@]}"
+  printf -- '-- %d in force · %d REVERTED · %d unverified · %d absent --\n' "$pass" "$revert" "$unverified" "$absent"
+}
+
+if [[ -n "$log_file" ]]; then
+  report | tee -a "$log_file"
+else
+  report
+fi
+
+if (( revert > 0 )); then
+  logger -t "$alert_tag" -- "ALERT: ${revert} no-git control(s) REVERTED (config ${config_file})" 2>/dev/null
+  printf '\nFAIL: %d control(s) reverted. A control has been switched off — investigate now.\n' "$revert"
+  exit 1
+fi
+printf '\nOK: all configured no-git controls in force.\n'
+exit 0

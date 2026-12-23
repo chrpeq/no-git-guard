@@ -1,0 +1,37 @@
+#!/bin/sh
+# git — blocking command shim for hosts where Git is prohibited. Install it ahead of the packaged
+# binary on PATH (the installer puts it in the prefix's bin directory). It never runs Git.
+#
+# POSIX sh on purpose: this runs on every attempted Git call, needs nothing from Bash, and dash
+# starts several times faster.
+#
+# It answers exactly the one-argument probes `git --version` and `git version` with a synthetic
+# string, because some desktop clients check for Git before their interface starts. Every other
+# invocation is refused with exit 126 and logged to the journal (tag no-git-command); the block
+# volume per day is itself a useful diagnostic for finding a tool that keeps trying.
+#
+# Deliberately reads no configuration: it runs on every attempted Git call, and a control that a
+# file edit can switch off is the kind this project exists to stop losing. Only the subcommand
+# word is logged, never the remaining arguments, because those can carry URLs with credentials.
+
+set -u
+
+readonly synthetic_version='git version 2.47.2'
+
+if [ "$#" -eq 1 ] && { [ "$1" = "--version" ] || [ "$1" = "version" ]; }; then
+  logger -t no-git-version-probe -- "synthetic Git version probe; uid=$(id -u); pid=$$; ppid=$PPID; cwd=$PWD" 2>/dev/null
+  printf '%s\n' "$synthetic_version"
+  exit 0
+fi
+
+case "${1-}" in
+  "") subcommand="(none)" ;;
+  -*) subcommand="(option)" ;;
+  *[!a-z0-9-]*) subcommand="(other)" ;;
+  *) subcommand="$1" ;;
+esac
+
+message="BLOCKED: Git is prohibited on this host (no-git-guard command shim)"
+logger -t no-git-command -- "${message}; subcommand=${subcommand}; uid=$(id -u); pid=$$; ppid=$PPID; cwd=$PWD" 2>/dev/null
+printf '%s\n' "$message" >&2
+exit 126

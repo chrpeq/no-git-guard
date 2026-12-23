@@ -1,0 +1,486 @@
+#!/usr/bin/env bash
+# no-git-guard — keep a guarded entry name (default `.git`) from existing under configured roots.
+#
+# Why a filesystem guard as well as a command shim: AI tools create repository metadata through
+# embedded Git libraries (gix, libgit2) without running the `git` command, so a PATH shim never
+# sees them. This daemon neutralises the entries themselves:
+#   empty directory or empty file   -> removed (terminal; empty removals cannot accumulate)
+#   anything else, including links  -> renamed beside its source to
+#                                      <name>-forbidden-<YYYYmmdd-HHMMSS>-<epoch-ns>-<pid>-<random>
+#                                      so it stops acting as repository metadata at once, nothing
+#                                      is destroyed and a symlink leaf is never followed
+# Retention is bounded per parent directory: beyond max_quarantine_per_dir the oldest quarantines
+# are moved to the trash directory. A regenerating source therefore cannot fill its own tree (the
+# failure that once accumulated 54.79 GB over 11 days); the trash is one place to watch and empty.
+#
+# Detection: a full scan at start-up and every scan interval (each scan also re-arms the inotify
+# watch set, so a directory created mid-cycle is covered from the next cycle), inotify between
+# scans for directories that already existed, and a fast loop over configured deep-generator roots
+# that sit below the watch depth. A watchdog restarts that loop if it dies, because the service
+# manager only restarts the main process.
+#
+# Neutralisation invariant: retention bounds and alert back-pressure govern only how much is kept
+# and how often a human is alerted. They never stop an occurrence being neutralised.
+#
+# Usage: no-git-guard [--config FILE] [--once]
+#   --config FILE  configuration (default $NO_GIT_GUARD_CONFIG or /etc/no-git-guard/no-git-guard.toml)
+#   --once         run one full scan, then exit
+# Exit status: 0 after --once, 2 on a usage, dependency or configuration error. Otherwise it runs
+# until stopped. On SIGTERM, SIGINT or SIGHUP it stops its helper processes (the deep-scan loop and
+# the inotify watchers) and then dies of the same signal, so the service manager sees a clean stop.
+#
+# Shell options: `set -u` catches a misspelt variable. `set -e` is deliberately not used: a daemon
+# must survive a failed `mv` or a vanished directory and log it, not exit. `pipefail` makes a
+# failed command inside a pipeline visible wherever a pipeline's status is read.
+
+set -u -o pipefail
+
+here="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
+readonly lib_dir="${here}/../lib"
+
+config_file="${NO_GIT_GUARD_CONFIG:-/etc/no-git-guard/no-git-guard.toml}"
+run_once=0
+
+guard_name=""
+scan_interval=0
+deep_scan_interval=0
+watch_depth=0
+max_quarantine_per_dir=0
+escalation_threshold=0
+escalation_cooldown=0
+trash_alert_bytes=0
+log_file=""
+log_tag=""
+alert_tag=""
+state_dir=""
+trash_dir=""
+exclude_regex=""
+shallow_roots=()
+scan_roots=()
+strict_roots=()
+deep_roots=()
+exempt_prefixes=()
+config_warnings=()
+
+usage() {
+  cat <<'EOF_USAGE'
+Usage: no-git-guard [--config FILE] [--once]
+  --config FILE  configuration (default $NO_GIT_GUARD_CONFIG or /etc/no-git-guard/no-git-guard.toml)
+  --once         run one full scan, then exit
+EOF_USAGE
+}
+
+die() {
+  printf 'no-git-guard: %s\n' "$1" >&2
+  exit 2
+}
+
+parse_args() {
+  while (( $# > 0 )); do
+    case "$1" in
+      --config) (( $# >= 2 )) || die "--config needs a file"; config_file="$2"; shift 2 ;;
+      --once) run_once=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown argument: $1" ;;
+    esac
+  done
+}
+
+load_config() {
+  local records key value
+  records="$(python3 -B "${lib_dir}/ngg_config.py" guard "$config_file")" || exit 2
+  while IFS=$'\t' read -r key value; do
+    case "$key" in
+      name) guard_name="$value" ;;
+      scan_interval_seconds) scan_interval="$value" ;;
+      deep_scan_interval_seconds) deep_scan_interval="$value" ;;
+      watch_depth) watch_depth="$value" ;;
+      max_quarantine_per_dir) max_quarantine_per_dir="$value" ;;
+      escalation_threshold) escalation_threshold="$value" ;;
+      escalation_cooldown_seconds) escalation_cooldown="$value" ;;
+      trash_alert_bytes) trash_alert_bytes="$value" ;;
+      log_file) log_file="$value" ;;
+      log_tag) log_tag="$value" ;;
+      alert_tag) alert_tag="$value" ;;
+      state_dir) state_dir="$value" ;;
+      trash_dir) trash_dir="$value" ;;
+      exclude_regex) exclude_regex="$value" ;;
+      shallow_root) shallow_roots+=("$value") ;;
+      scan_root) scan_roots+=("$value") ;;
+      strict_root) strict_roots+=("$value") ;;
+      deep_root) deep_roots+=("$value") ;;
+      exempt_prefix) exempt_prefixes+=("$value") ;;
+      warning) config_warnings+=("$value") ;;
+      *) die "internal error: unexpected config record '$key'" ;;
+    esac
+  done <<< "$records"
+}
+
+require_commands() {
+  local cmd
+  for cmd in python3 find inotifywait timeout logger realpath du stat pgrep sha256sum; do
+    command -v "$cmd" >/dev/null 2>&1 || die "required command not found: $cmd"
+  done
+}
+
+# Under systemd, standard output is a journal stream that carries the unit's identity for every
+# line. A message sent with logger(1) is attributed to the unit only if journald can still read the
+# sender's cgroup, which a short-lived logger process often no longer has; `journalctl -u` then
+# misses the line. So write to the stream when there is one and use logger otherwise.
+journal_stdout=0
+detect_journal_stream() {
+  [[ -n "${JOURNAL_STREAM:-}" ]] || return 0
+  [[ "$(stat -L -c '%d:%i' "/proc/$$/fd/1" 2>/dev/null)" == "$JOURNAL_STREAM" ]] && journal_stdout=1
+  return 0
+}
+
+log_event() {
+  local message="$1"
+  if [[ -n "$log_file" ]]; then
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" "$message" >> "$log_file"
+  fi
+  if (( journal_stdout )); then
+    printf '%s\n' "$message"
+  else
+    logger -t "$log_tag" -- "$message"
+  fi
+}
+
+alert() {
+  logger -t "$alert_tag" -- "ALERT: no-git-guard $1"
+}
+
+# A root of "/" covers every absolute path; otherwise the path must be the root or below it.
+is_under() {
+  local path="$1" root="$2"
+  [[ "$root" == "/" || "$path" == "$root" || "$path" == "$root/"* ]]
+}
+
+is_governed_parent() {
+  local parent="$1" root
+  for root in "${shallow_roots[@]}"; do
+    [[ "$parent" == "$root" ]] && return 0
+  done
+  for root in "${scan_roots[@]}" "${strict_roots[@]}" "${deep_roots[@]}"; do
+    is_under "$parent" "$root" && return 0
+  done
+  return 1
+}
+
+# Legitimate repositories whose owning tool needs them (for example Cargo's git checkouts).
+is_exempt() {
+  local path="$1" prefix
+  for prefix in "${exempt_prefixes[@]}"; do
+    [[ "$path" == "$prefix"* ]] && return 0
+  done
+  return 1
+}
+
+# State files are keyed by a hash of the parent path, so two parents never share a counter and a
+# long path cannot exceed the filename limit.
+state_key() {
+  printf '%s' "$1" | sha256sum | cut -c1-32
+}
+
+# Read a non-negative integer from a state file; anything else (absent, empty, damaged) reads as 0.
+read_counter() {
+  local value
+  value="$(cat "$1" 2>/dev/null)"
+  [[ "$value" =~ ^[0-9]+$ ]] && printf '%s' "$value" || printf '0'
+}
+
+# Per-source back-pressure for alerting only: count neutralisations of one parent and emit one
+# loud escalation when the count crosses the threshold, then at most one per cooldown.
+backpressure_and_escalate() {
+  local key count_file escalated_file n now last
+  key="$(state_key "$1")"
+  count_file="${state_dir}/count_${key}"
+  escalated_file="${state_dir}/escalated_${key}"
+  n=$(( $(read_counter "$count_file") + 1 ))
+  printf '%s' "$n" > "$count_file" 2>/dev/null || return 0
+  (( n >= escalation_threshold )) || return 0
+  now="$(date +%s)"
+  last="$(read_counter "$escalated_file")"
+  (( now - last >= escalation_cooldown )) || return 0
+  printf '%s' "$now" > "$escalated_file"
+  log_event "ESCALATION: source '$1' neutralised ${n} times — regenerating generator, human attention needed"
+  alert "escalation — '$1' neutralised ${n}x (regenerating source)"
+}
+
+alert_if_trash_over_limit() {
+  local bytes now last marker="${state_dir}/trash_alerted"
+  (( trash_alert_bytes > 0 )) || return 0
+  bytes="$(du -sb -- "$trash_dir" 2>/dev/null | cut -f1)"
+  [[ -n "$bytes" ]] && (( bytes > trash_alert_bytes )) || return 0
+  now="$(date +%s)"
+  last="$(read_counter "$marker")"
+  (( now - last >= escalation_cooldown )) || return 0
+  printf '%s' "$now" > "$marker"
+  log_event "TRASH over limit: ${trash_dir} holds ${bytes} bytes (limit ${trash_alert_bytes}) — review and empty it"
+  alert "trash ${trash_dir} holds ${bytes} bytes (limit ${trash_alert_bytes})"
+}
+
+# Move one pruned quarantine into the trash and record where it went. Nothing is deleted. The
+# manifest row is tab-separated: time, source, destination; both paths are shell-quoted (printf %q)
+# so a tab or line break in a name cannot break the row.
+move_to_trash() {
+  local source="$1" dest
+  if ! mkdir -p -- "$trash_dir" 2>/dev/null; then
+    log_event "FAILED trash directory unavailable: ${trash_dir} (kept ${source})"
+    return 1
+  fi
+  dest="${trash_dir}/$(date '+%Y%m%d-%H%M%S')-$$-${RANDOM}${RANDOM}-$(basename -- "$source")"
+  if mv -T --no-clobber -- "$source" "$dest" 2>/dev/null && [[ ! -e "$source" && ! -L "$source" ]]; then
+    printf '%s\t%q\t%q\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" "$source" "$dest" >> "${trash_dir}/manifest.tsv"
+    log_event "PRUNED bounded-quarantine (over ${max_quarantine_per_dir}): ${source} -> ${dest}"
+    return 0
+  fi
+  log_event "FAILED to move quarantine to trash: ${source}"
+  return 1
+}
+
+# Keep the newest max_quarantine_per_dir quarantines under a parent. Order comes from the
+# timestamp embedded in the name, which records when the quarantine happened; a directory's
+# mtime records when its contents last changed and can be older than the rename.
+prune_quarantines() {
+  local parent="$1" name i moved=0
+  local -a quarantines=()
+  while IFS= read -r name; do
+    quarantines+=("$name")
+  done < <(find "$parent" -mindepth 1 -maxdepth 1 -name "${guard_name}-forbidden-*" -printf '%f\n' 2>/dev/null | LC_ALL=C sort -r)
+  for (( i = max_quarantine_per_dir; i < ${#quarantines[@]}; i++ )); do
+    move_to_trash "${parent}/${quarantines[$i]}" && moved=1
+  done
+  (( moved )) && alert_if_trash_over_limit
+  return 0
+}
+
+handle_entry() {
+  local target="$1" parent entry_type quarantine
+
+  [[ "$(basename -- "$target")" == "$guard_name" ]] || return 0
+  [[ -e "$target" || -L "$target" ]] || return 0
+
+  parent="$(realpath -m -- "$(dirname -- "$target")")"
+  target="${parent%/}/${guard_name}"
+
+  is_exempt "$target" && return 0
+  if ! is_governed_parent "$parent"; then
+    log_event "REFUSED unmanaged path: ${target}"
+    return 1
+  fi
+
+  if [[ -d "$target" && ! -L "$target" ]] && rmdir -- "$target" 2>/dev/null; then
+    log_event "REMOVED empty forbidden directory: ${target}"
+    backpressure_and_escalate "$parent"
+    return 0
+  fi
+  if [[ -f "$target" && ! -L "$target" && ! -s "$target" ]] && rm -f -- "$target"; then
+    log_event "REMOVED empty forbidden file: ${target}"
+    backpressure_and_escalate "$parent"
+    return 0
+  fi
+
+  if [[ -L "$target" ]]; then entry_type="symlink"
+  elif [[ -d "$target" ]]; then entry_type="directory"
+  elif [[ -f "$target" ]]; then entry_type="file"
+  else entry_type="entry"
+  fi
+
+  quarantine="${parent%/}/${guard_name}-forbidden-$(date '+%Y%m%d-%H%M%S-%s%N')-$$-${RANDOM}${RANDOM}"
+  if mv -T --no-clobber -- "$target" "$quarantine" 2>/dev/null \
+      && [[ ! -e "$target" && ! -L "$target" ]] \
+      && [[ -e "$quarantine" || -L "$quarantine" ]]; then
+    log_event "QUARANTINED forbidden ${entry_type}: ${target} -> ${quarantine}"
+    prune_quarantines "$parent"
+    backpressure_and_escalate "$parent"
+    return 0
+  fi
+
+  # Two detection paths can see one event (a watcher and the periodic scan, or two scans). The
+  # loser's rename fails because the winner has already acted; that is not a failure.
+  if [[ ! -e "$target" && ! -L "$target" ]]; then
+    log_event "ALREADY neutralised by another pass: ${target}"
+    return 0
+  fi
+  log_event "FAILED to neutralise forbidden ${entry_type}: ${target}"
+  return 1
+}
+
+# find(1) arguments that print every guarded entry under a root and do not descend into it.
+# Standard roots also prune the excluded dependency, build and cache directories.
+find_entries() {
+  local root="$1" mode="$2"
+  if [[ "$mode" == "standard" && -n "$exclude_regex" ]]; then
+    find "$root" -regextype posix-extended \
+      \( -type d -regex "$exclude_regex" -prune \) -o \
+      \( -name "$guard_name" -print0 -prune \) 2>/dev/null
+  else
+    find "$root" -name "$guard_name" -print0 -prune 2>/dev/null
+  fi
+}
+
+scan_tree() {
+  local root="$1" mode="$2" target
+  [[ -d "$root" ]] || return 0
+  while IFS= read -r -d '' target; do
+    handle_entry "$target"
+  done < <(find_entries "$root" "$mode")
+}
+
+scan_shallow() {
+  local root="$1" target="${1%/}/${guard_name}"
+  [[ -e "$target" || -L "$target" ]] && handle_entry "$target"
+  return 0
+}
+
+scan_all() {
+  local root
+  for root in "${shallow_roots[@]}"; do scan_shallow "$root"; done
+  for root in "${scan_roots[@]}"; do scan_tree "$root" standard; done
+  for root in "${strict_roots[@]}"; do scan_tree "$root" strict; done
+  # Deep roots belong to the deep-scan loop; scanning them here too would race it for one entry.
+  if (( run_once )); then
+    for root in "${deep_roots[@]}"; do scan_tree "$root" strict; done
+  fi
+}
+
+deep_scan_loop() {
+  local root
+  printf '%s' "$BASHPID" > "${state_dir}/deep-scan.pid"
+  while true; do
+    for root in "${deep_roots[@]}"; do scan_tree "$root" strict; done
+    sleep "$deep_scan_interval"
+  done
+}
+
+# Watch one root for one scan interval. The watch list is rebuilt every cycle from the directories
+# that exist now, up to watch_depth below the root. inotifywait exits early when a listed
+# directory vanished between find and the watch set-up or when an inotify limit is reached; its
+# message is logged once per cycle so the condition is visible, and the main loop keeps the cycle
+# to one scan interval so an early exit cannot turn into a continuous rescan.
+watch_root_once() {
+  local root="$1" mode="$2" event_path errors="${state_dir}/inotify-${BASHPID}.err"
+  while IFS= read -r event_path; do
+    [[ "$(basename -- "$event_path")" == "$guard_name" ]] || continue
+    handle_entry "$event_path"
+  done < <(
+    {
+      case "$mode" in
+        shallow) printf '%s\n' "$root" ;;
+        strict) find "$root" -maxdepth "$watch_depth" -type d -print 2>/dev/null ;;
+        *)
+          if [[ -n "$exclude_regex" ]]; then
+            find "$root" -maxdepth "$watch_depth" -regextype posix-extended \
+              \( -type d -regex "$exclude_regex" -prune \) -o \( -type d -print \) 2>/dev/null
+          else
+            find "$root" -maxdepth "$watch_depth" -type d -print 2>/dev/null
+          fi
+          ;;
+      esac
+    } | timeout "$scan_interval" inotifywait -q -m -e create -e moved_to --format '%w%f' --fromfile - 2>"$errors"
+  )
+  if [[ -s "$errors" ]]; then
+    log_event "WATCH ${root}: inotifywait stopped early: $(head -n 1 -- "$errors") — the periodic scan covers the rest of this cycle"
+  fi
+  rm -f -- "$errors"
+}
+
+watch_all_once() {
+  local root
+  local -a pids=()
+  for root in "${shallow_roots[@]}"; do
+    [[ -d "$root" ]] && { watch_root_once "$root" shallow & pids+=("$!"); }
+  done
+  for root in "${scan_roots[@]}"; do
+    [[ -d "$root" ]] && { watch_root_once "$root" standard & pids+=("$!"); }
+  done
+  for root in "${strict_roots[@]}"; do
+    [[ -d "$root" ]] && { watch_root_once "$root" strict & pids+=("$!"); }
+  done
+  if (( ${#pids[@]} > 0 )); then
+    wait "${pids[@]}" 2>/dev/null
+  else
+    sleep_ms "$(( scan_interval * 1000 ))"
+  fi
+}
+
+now_ms() {
+  date '+%s%3N'
+}
+
+# Sleep in a child and wait for it, so a trapped signal interrupts the wait at once.
+sleep_ms() {
+  (( $1 > 0 )) || return 0
+  sleep "$(( $1 / 1000 )).$(printf '%03d' "$(( $1 % 1000 ))")" &
+  wait "$!" 2>/dev/null
+  return 0
+}
+
+# Send a signal to a process and everything below it, children first.
+kill_tree() {
+  local child
+  for child in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$child"; done
+  kill -TERM "$1" 2>/dev/null
+}
+
+# Stop every helper (deep-scan loop, watchers and their inotifywait, a sleeping timer), then die
+# of the signal that was received so the caller sees a stop by signal, not an exit code.
+on_signal() {
+  local signal="$1" child
+  trap - TERM INT HUP
+  for child in $(pgrep -P "$$" 2>/dev/null); do kill_tree "$child"; done
+  log_event "STOPPED by SIG${signal}"
+  kill -s "$signal" "$$"
+}
+
+main() {
+  local deep_pid="" started elapsed first=1 warning
+
+  parse_args "$@"
+  require_commands
+  load_config
+  detect_journal_stream
+  trap 'on_signal TERM' TERM
+  trap 'on_signal INT' INT
+  trap 'on_signal HUP' HUP
+
+  if [[ -n "$log_file" ]]; then
+    mkdir -p -- "$(dirname -- "$log_file")" 2>/dev/null
+    { : >> "$log_file"; } 2>/dev/null || die "cannot append to log file: $log_file"
+  fi
+  mkdir -p -- "$state_dir" 2>/dev/null || die "cannot create state directory: $state_dir"
+
+  log_event "STARTED config=${config_file} name=${guard_name} scan_interval=${scan_interval}s deep_scan=${deep_scan_interval}s watch_depth=${watch_depth} max_quarantine_per_dir=${max_quarantine_per_dir} trash=${trash_dir}"
+  for warning in "${config_warnings[@]}"; do log_event "CONFIG WARNING: ${warning}"; done
+
+  if (( ${#deep_roots[@]} > 0 && ! run_once )); then
+    deep_scan_loop &
+    deep_pid=$!
+  fi
+
+  while true; do
+    started="$(now_ms)"
+    scan_all
+    if (( first )); then
+      elapsed=$(( $(now_ms) - started ))
+      log_event "STARTUP-SCAN complete in ${elapsed}ms: shallow=${#shallow_roots[@]} scan=${#scan_roots[@]} strict=${#strict_roots[@]} deep=${#deep_roots[@]} roots"
+      first=0
+    fi
+    (( run_once )) && exit 0
+
+    if [[ -n "$deep_pid" ]] && ! kill -0 "$deep_pid" 2>/dev/null; then
+      log_event "WATCHDOG: deep_scan_loop (pid ${deep_pid}) died — restarting"
+      alert "deep_scan_loop died and was restarted"
+      deep_scan_loop &
+      deep_pid=$!
+    fi
+    watch_all_once
+    # A cycle is one scan interval long. If every watcher exited early, wait out the remainder
+    # rather than scanning again at once.
+    elapsed=$(( $(now_ms) - started ))
+    sleep_ms "$(( scan_interval * 1000 - elapsed ))"
+  done
+}
+
+main "$@"

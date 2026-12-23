@@ -1,0 +1,87 @@
+# Sample configuration for a demonstration run of the verifier from the repository checkout:
+#
+#   bin/no-git-verify --config examples/sample.toml        (exit 0: every control in force)
+#
+# It checks the settings files under examples/settings/ and the shim in bin/, reads no file outside
+# this repository and writes no log. Copy it, flip one value in a settings file and run it again
+# to see a REVERTED control and exit 1. Paths resolve against this file's folder.
+
+[guard]
+# The verifier does not use guard settings; a config is valid only with at least one guard root.
+shallow_roots = []
+scan_roots = ["."]
+log_file = ""
+log_tag = "no-git-guard-example"
+alert_tag = "no-git-verify-example"
+state_dir = "state"
+trash_dir = "trash"
+
+[verify]
+log_file = ""
+alert_tag = "no-git-verify-example"
+
+[verify.shim]
+path = "../bin/git"
+# The demonstration does not install the shim on PATH. On an installed host this is true.
+first_on_path = false
+
+[[verify.setting]]
+name = "Codex memories"
+format = "toml"
+path = "settings/codex-config.toml"
+key = "features.memories"
+expect = false
+
+[[verify.setting]]
+name = "VS Code git.enabled"
+format = "jsonc"
+path = "settings/vscode-settings.json"
+key = "git.enabled"
+expect = false
+
+[[verify.setting]]
+name = "VS Code autoRepositoryDetection"
+format = "jsonc"
+path = "settings/vscode-settings.json"
+key = "git.autoRepositoryDetection"
+expect = false
+
+[[verify.setting]]
+name = "VS Code openRepositoryInParent"
+format = "jsonc"
+path = "settings/vscode-settings.json"
+key = "git.openRepositoryInParentFolders"
+expect = "never"
+
+[[verify.setting]]
+name = "VS Code chat checkpoints"
+format = "jsonc"
+path = "settings/vscode-settings.json"
+key = "chat.checkpoints.enabled"
+expect = false
+
+[[verify.setting]]
+name = "Gemini checkpointing"
+format = "jsonc"
+path = "settings/gemini-settings.json"
+key = "general.checkpointing.enabled"
+expect = false
+
+[[verify.setting]]
+name = "Claude Code Bash git deny"
+format = "jsonc"
+path = "settings/claude-settings.json"
+key = "permissions.deny"
+contains = "Bash(git:*)"
+
+[[verify.setting]]
+name = "Not-installed tool"
+format = "json"
+path = "settings/not-installed.json"
+key = "history.enabled"
+expect = false
+
+[[verify.absent]]
+label = "No guarded entry in examples"
+root = "."
+max_depth = 3

@@ -1,0 +1,168 @@
+# no-git-guard configuration — installed to /etc/no-git-guard/no-git-guard.toml.
+#
+# One file configures the guard daemon, the verifier and the test harness. Relative paths resolve
+# against this file's folder and `~` expands to the home directory of the user running the program
+# (root, under the shipped systemd units). Unknown keys are rejected so that a mistyped key cannot
+# leave a control looking configured when it is not. Every key below shows its default unless the
+# comment says otherwise.
+
+[guard]
+# The guarded entry name. The environment variable GUARD_NAME overrides it.
+name = ".git"
+
+# Full scan cadence. Each scan also re-arms the inotify watch set, so this is the worst-case delay
+# for an entry created in a directory that appeared after the current cycle began.
+scan_interval_seconds = 60
+# Cadence of the fast loop over deep_generator_roots.
+deep_scan_interval_seconds = 3
+# inotify watches directories up to this depth below each scan and strict root.
+watch_depth = 3
+# Quarantines kept per parent directory; older ones move to trash_dir.
+max_quarantine_per_dir = 3
+# Neutralisations of one parent before a loud escalation, and the minimum gap between alerts.
+escalation_threshold = 10
+escalation_cooldown_seconds = 3600
+
+# Plain-text log in addition to the journal. Empty string = journal only.
+log_file = "/var/log/no-git-guard.log"
+log_tag = "no-git-guard"
+# Journal tag for escalations and watchdog alerts; shared with the verifier so one tag carries
+# every alert.
+alert_tag = "no-git-verify"
+state_dir = "/run/no-git-guard"
+
+# Pruned quarantines are moved here, never deleted. Keep it outside the scanned roots and on the
+# same filesystem as the roots where possible (a cross-filesystem move is a copy). An alert fires
+# when it grows past trash_alert_bytes (0 disables the alert).
+trash_dir = "/var/lib/no-git-guard/trash"
+trash_alert_bytes = 1073741824
+
+# Directories checked at direct-child depth only. "/" covers a stray /.git at the filesystem root.
+shallow_roots = ["/"]
+
+# Trees scanned in full, pruning exclude_dirs. List the places where people and tools create
+# work: home directories, service roots, project folders.
+scan_roots = ["/home", "/srv", "~"]
+
+# Trees scanned in full without pruning, for tool stores that sit inside an excluded name
+# (for example a coding agent's memory store under a dot-directory).
+strict_roots = ["~/.codex/memories"]
+
+# Generators that write repositories deeper than watch_depth; scanned every
+# deep_scan_interval_seconds. Empty by default: add the store of any tool observed to do this.
+deep_generator_roots = []
+
+# Real repositories whose owning tool needs them. A prefix ending in "/" matches the folder and
+# everything below it; one that does not matches any name that starts with it.
+exempt_prefixes = ["~/.cargo/git/", "~/.oh-my-zsh/", "~/.oh-my-zsh-"]
+
+# Directory names pruned from scan_roots: regenerable dependency, build and cache trees and tool
+# session stores. A guarded entry inside one is still prohibited; it is just not policed here.
+exclude_dirs = [
+  "node_modules", ".next", "dist", "build", "target", ".cache", ".codex", ".claude", ".cargo",
+  ".npm", ".local", ".pnpm-store", ".gradle", ".expo", ".venv",
+]
+
+[harness]
+# tests/run.sh and tests/service-check.sh refuse to run with the guarded name ".git" when the
+# hostname matches one of these shell patterns (case-insensitive) or one of these units is active,
+# so a forgotten GUARD_NAME override cannot create .git fixtures on a protected host. On such a
+# host run the tests with GUARD_NAME=.vcs-sentinel or another substitute name.
+protected_hosts = []
+protected_units = ["no-git-guard.service"]
+
+[verify]
+# Report log appended on every run. Empty string = standard output only.
+log_file = "/var/log/no-git-verify.log"
+alert_tag = "no-git-verify"
+
+[verify.shim]
+path = "/usr/local/bin/git"
+# Require `git` on PATH to resolve to the shim.
+first_on_path = true
+
+[[verify.unit]]
+name = "no-git-guard.service"
+expect = "active+enabled"
+required = true
+
+[[verify.unit]]
+name = "no-git-verify.timer"
+expect = "active+enabled"
+required = true
+
+# Effective-value checks. format is toml, json or jsonc. Set exactly one of `expect` (type-strict
+# equality) or `contains` (list membership). A file that does not exist is reported ABSENT and
+# does not fail the run; a file that exists but cannot be parsed, or lacks the key, is REVERTED.
+# `unverified_note` reports a matching value as UNVERIFIED when its effect is not proven.
+
+[[verify.setting]]
+name = "Codex memories"
+format = "toml"
+path = "~/.codex/config.toml"
+key = "features.memories"
+expect = false
+
+[[verify.setting]]
+name = "VS Code git.enabled"
+format = "jsonc"
+path = "~/.config/Code/User/settings.json"
+key = "git.enabled"
+expect = false
+
+[[verify.setting]]
+name = "VS Code autoRepositoryDetection"
+format = "jsonc"
+path = "~/.config/Code/User/settings.json"
+key = "git.autoRepositoryDetection"
+expect = false
+
+[[verify.setting]]
+name = "VS Code openRepositoryInParent"
+format = "jsonc"
+path = "~/.config/Code/User/settings.json"
+key = "git.openRepositoryInParentFolders"
+expect = "never"
+
+[[verify.setting]]
+name = "VS Code chat checkpoints"
+format = "jsonc"
+path = "~/.config/Code/User/settings.json"
+key = "chat.checkpoints.enabled"
+expect = false
+
+[[verify.setting]]
+name = "Copilot related files from history"
+format = "jsonc"
+path = "~/.config/Code/User/settings.json"
+key = "github.copilot.chat.edits.suggestRelatedFilesFromGitHistory"
+expect = false
+
+[[verify.setting]]
+name = "Gemini Code Assist codebase"
+format = "jsonc"
+path = "~/.config/Code/User/settings.json"
+key = "geminicodeassist.localCodebaseAwareness"
+expect = false
+
+[[verify.setting]]
+name = "Gemini checkpointing"
+format = "jsonc"
+path = "~/.gemini/settings.json"
+key = "general.checkpointing.enabled"
+expect = false
+unverified_note = "some Gemini-based tools use a different schema; effect not proven"
+
+[[verify.setting]]
+name = "Claude Code Bash git deny"
+format = "jsonc"
+path = "~/.claude/settings.json"
+key = "permissions.deny"
+contains = "Bash(git:*)"
+
+# Behavioural checks: a guarded entry under this root means the source-side control is not
+# working even though its setting reads correctly.
+[[verify.absent]]
+label = "Codex memories effective"
+root = "~/.codex/memories"
+max_depth = 2
